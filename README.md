@@ -239,6 +239,10 @@ Your settings are saved to `~/.config/perchboard/` (override with the
   splits the feed into an `AI` category and `Other` by title; categories collapse.
   Set the max length, click ✕ to permanently ignore an item, read items dim, and
   new items raise a notification.
+  Click ☑ to select several items — one by one, a run of rows with shift-click, a
+  whole category, or everything shown — and mark them read, save or ignore them
+  together; a removal can be undone for a few minutes, all at once if needed.
+  The Saved tab has a search box.
 - **RSS article opening** — each feed has independent **Archive.today** and
   **PerchBoard reader** checkboxes, available when adding or editing a feed.
   Leave both off to open the original website (unless AI summary is enabled).

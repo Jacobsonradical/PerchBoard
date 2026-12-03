@@ -18,6 +18,10 @@ import { normFeed, articleLink } from '../lib/articleLink'
 //  - read items dim and stop "shining" (stored in state.read)
 //  - Saved items render flat (not highlighted) and are themselves tabbed by site
 //    and grouped into the same filter sections.
+//  - select mode (☑ in the tab bar): tick several rows — or a whole section, or
+//    everything shown; shift-click ticks a whole run of rows — and mark them
+//    read / save / ignore / remove in one go
+//  - the Saved tab has a search box (matches title or site)
 //
 // Feeds/filters are added/removed via buttons in the settings panel.
 
@@ -62,6 +66,17 @@ export default function RSSWidget({ widget, onChange }) {
   const [tab, setTab] = useState(() => feeds[0]?.url || 'saved')
   // Active site sub-tab within Saved: 'all' or a saved site key.
   const [savedSite, setSavedSite] = useState('all')
+  // Select mode: rows turn into tickable entries and a bar of group actions
+  // replaces the per-row buttons. `selected` holds the ticked guids; it only
+  // lives in memory and is emptied whenever the view (tab / sub-tab) changes,
+  // so a group action can never touch rows that are not on screen.
+  const [selectMode, setSelectMode] = useState(false)
+  const [selected, setSelected] = useState(() => new Set())
+  // Row of the last plain click — the fixed end of a shift-click range.
+  const anchorRef = useRef(null)
+  // Search text for the Saved tab (memory only).
+  const [savedQuery, setSavedQuery] = useState('')
+  useEffect(() => { setSelected(new Set()); anchorRef.current = null }, [tab, savedSite, savedQuery])
   // Items in their "grace period" after the user clicked remove/ignore (3c).
   // They stay in the list, shown as an undoable "removing…" row, and are only
   // really dropped when the grace period expires. The pending entries live in
@@ -115,15 +130,27 @@ export default function RSSWidget({ widget, onChange }) {
     if (st.read.includes(guid)) return
     patch({ state: { ...st, read: [...st.read, guid].slice(-1000) } })
   }
+  // Group version of markRead, for the select bar.
+  const markReadMany = (guids) => {
+    const have = new Set(st.read)
+    const add = guids.filter((g) => !have.has(g))
+    if (add.length > 0) patch({ state: { ...st, read: [...st.read, ...add].slice(-1000) } })
+  }
   // Saved items keep the full payload (incl. feedUrl + source) so the Saved tab
   // can re-group them by site and filter exactly like the live feed.
   const saved = st.saved || []
+  const savedShape = (item) => (
+    { guid: item.guid, title: item.title, link: item.link, source: item.source, feedUrl: item.feedUrl, published: item.published }
+  )
   const save = (item) => {
     if (saved.some((x) => x.guid === item.guid)) return
-    patch({ state: { ...st, saved: [
-      { guid: item.guid, title: item.title, link: item.link, source: item.source, feedUrl: item.feedUrl, published: item.published },
-      ...saved,
-    ] } })
+    patch({ state: { ...st, saved: [savedShape(item), ...saved] } })
+  }
+  // Group version of save: one write for the whole selection.
+  const saveMany = (items) => {
+    const have = new Set(saved.map((x) => x.guid))
+    const add = items.filter((it) => !have.has(it.guid)).map(savedShape)
+    if (add.length > 0) patch({ state: { ...st, saved: [...add, ...saved] } })
   }
   // Start a grace period instead of removing outright (3c) — applies to BOTH a
   // live item's "Ignore" and a saved item's "Remove". The entry is written to
@@ -131,35 +158,52 @@ export default function RSSWidget({ widget, onChange }) {
   // "removing…" strip; the timer effect below finalizes it unless undone.
   //   kind 'ignore' -> live feed item (will be added to state.ignored)
   //   kind 'unsave' -> saved item    (will be dropped from state.saved)
-  const scheduleRemove = (guid, kind) => {
-    patch({ state: { ...st, pendingRemovals: { ...pendingMap, [guid]: { kind, at: Date.now() } } } })
+  const scheduleRemove = (guid, kind) => scheduleRemoveMany([guid], kind)
+  // All guids share one click time, so a group removal also expires together.
+  const scheduleRemoveMany = (guids, kind) => {
+    const at = Date.now()
+    const pend = { ...pendingMap }
+    for (const guid of guids) pend[guid] = { kind, at }
+    patch({ state: { ...st, pendingRemovals: pend } })
   }
   // Commit the removal once the grace period expires. Reads the latest
   // widget/onChange via refs so a timer firing minutes later can't overwrite
   // unrelated changes made in the meantime. The pending entry is cleared in the
   // same write as the removal itself, so the two can never get out of sync.
+  //
+  // Every entry whose grace period is over is committed in the same write, not
+  // just the one whose timer fired. After a group removal dozens of timers come
+  // due in the same instant; if each wrote on its own they would all start from
+  // the same not-yet-re-rendered widget and overwrite one another.
   const finalizeRemove = (guid) => {
     const timers = removeTimers.current
-    if (timers.has(guid)) { clearTimeout(timers.get(guid)); timers.delete(guid) }
     const w = widgetRef.current
     const wst = w.state || {}
     const pend = { ...(wst.pendingRemovals || {}) }
-    const entry = pend[guid]
-    if (!entry) return // already undone (or finalized by another write)
-    delete pend[guid]
-    if (entry.kind === 'unsave') {
-      onChangeRef.current({ ...w, state: { ...wst, pendingRemovals: pend, saved: (wst.saved || []).filter((x) => x.guid !== guid) } })
-    } else { // 'ignore'
-      const ignored = (wst.ignored || []).includes(guid)
-        ? wst.ignored
-        : [...(wst.ignored || []), guid].slice(-1000)
-      onChangeRef.current({ ...w, state: { ...wst, pendingRemovals: pend, ignored } })
+    if (!pend[guid]) { // already undone (or finalized by another write)
+      if (timers.has(guid)) { clearTimeout(timers.get(guid)); timers.delete(guid) }
+      return
     }
+    const now = Date.now()
+    const unsave = new Set()
+    const ignore = []
+    for (const [g, p] of Object.entries(pend)) {
+      if (g !== guid && (p.at || 0) + RESERVE_MS > now) continue // still in its grace period
+      if (timers.has(g)) { clearTimeout(timers.get(g)); timers.delete(g) }
+      if (p.kind === 'unsave') unsave.add(g)
+      else ignore.push(g)
+      delete pend[g]
+    }
+    const next = { ...wst, pendingRemovals: pend }
+    if (unsave.size > 0) next.saved = (wst.saved || []).filter((x) => !unsave.has(x.guid))
+    if (ignore.length > 0) next.ignored = Array.from(new Set([...(wst.ignored || []), ...ignore])).slice(-1000)
+    onChangeRef.current({ ...w, state: next })
   }
   // Cancel a pending removal and keep the item.
-  const undoRemove = (guid) => {
+  const undoRemove = (guid) => undoRemoveMany([guid])
+  const undoRemoveMany = (guids) => {
     const pend = { ...pendingMap }
-    delete pend[guid]
+    for (const guid of guids) delete pend[guid]
     patch({ state: { ...st, pendingRemovals: pend } })
   }
   // Keep a finalize timer alive for every pending entry. Because the entries
@@ -313,12 +357,46 @@ export default function RSSWidget({ widget, onChange }) {
     </li>
   )
 
+  // Row used in select mode. The whole row is the click target and the title is
+  // plain text rather than a link, so ticking never opens the article.
+  // A plain click flips one row and becomes the anchor; a shift-click ticks
+  // every row between the anchor and the clicked one, in the order shown.
+  const toggleSelected = (guid, shift) => {
+    const from = rowOrder.indexOf(anchorRef.current)
+    const to = rowOrder.indexOf(guid)
+    if (shift && from >= 0 && to >= 0) {
+      const range = rowOrder.slice(Math.min(from, to), Math.max(from, to) + 1)
+      setSelected((prev) => new Set([...prev, ...range]))
+      return
+    }
+    anchorRef.current = guid
+    setSelected((prev) => {
+      const next = new Set(prev)
+      next.has(guid) ? next.delete(guid) : next.add(guid)
+      return next
+    })
+  }
+  const selectRow = (it, look) => (
+    <li
+      key={it.guid}
+      className={'feed-item selectable ' + look + (selected.has(it.guid) ? ' selected' : '')}
+      onClick={(e) => toggleSelected(it.guid, e.shiftKey)}
+    >
+      <input type="checkbox" className="feed-check" checked={selected.has(it.guid)} readOnly aria-label={'Select: ' + it.title} />
+      <div style={{ flex: 1 }}>
+        <span className="feed-title">{it.title}</span>
+        <div className="meta">{it.source} · {timeAgo(it.published)}</div>
+      </div>
+    </li>
+  )
+
   // Live item row: shines when unread, dims when read; Save + Ignore actions.
   // Ignore now goes through the same grace period as saved-remove (3c).
   // Tooltips use data-tip (custom CSS) instead of the native title, which the
   // browser often skips showing after a click or when the row shifts (3d).
   const liveRow = (it) => {
     if (pendingMap[it.guid]) return pendingRow(it)
+    if (selectMode) return selectRow(it, read.has(it.guid) ? 'read' : '')
     return (
       <li key={it.guid} className={'feed-item' + (read.has(it.guid) ? ' read' : '')}>
         <div style={{ flex: 1 }}>
@@ -336,6 +414,7 @@ export default function RSSWidget({ widget, onChange }) {
   // Saved item row: flat (never highlighted), with a grace-period remove (3c).
   const savedRow = (it) => {
     if (pendingMap[it.guid]) return pendingRow(it)
+    if (selectMode) return selectRow(it, 'flat')
     return (
       <li key={it.guid} className="feed-item flat">
         <div style={{ flex: 1 }}>
@@ -348,6 +427,79 @@ export default function RSSWidget({ widget, onChange }) {
       </li>
     )
   }
+
+  // What the current view shows — the list the group actions work on.
+  const onSaved = current === 'saved'
+  const query = savedQuery.trim().toLowerCase()
+  const visible = onSaved
+    ? (curSavedSite === 'all' ? saved : saved.filter((x) => savedKey(x) === curSavedSite))
+        .filter((x) => !query || ((x.title || '') + ' ' + savedSiteName(savedKey(x))).toLowerCase().includes(query))
+        .sort((a, b) => (b.published || '').localeCompare(a.published || ''))
+    : (data || []).filter((it) => it.feedUrl === current && inFeed(it)).slice(0, s.length || 50)
+  // Rows already waiting out a removal can only be undone, not selected.
+  const selectable = visible.filter((it) => !pendingMap[it.guid])
+  const removing = visible.filter((it) => pendingMap[it.guid])
+  // Only ever act on ticked rows that are still on screen.
+  const picked = selectable.filter((it) => selected.has(it.guid))
+  const allPicked = selectable.length > 0 && picked.length === selectable.length
+  const categories = categorize(visible, filters, onSaved ? undefined : { enabled: smartFilter, cats: st.llmCats || {} })
+  // Selectable rows top to bottom as they appear (collapsed sections left out),
+  // which is what a shift-click range walks over. An item filed under two
+  // sections counts at its first position.
+  const rowOrder = [...new Set(
+    categories
+      .filter((c) => !(categories.length > 1 && collapsed.has(c.name)))
+      .flatMap((c) => c.items)
+      .filter((it) => !pendingMap[it.guid])
+      .map((it) => it.guid),
+  )]
+
+  const leaveSelectMode = () => { setSelectMode(false); setSelected(new Set()) }
+  // Tick every given row, or untick them all if they are all ticked already.
+  // Used by "Select all" and by the per-section toggle.
+  const toggleMany = (items) => {
+    const guids = items.filter((it) => !pendingMap[it.guid]).map((it) => it.guid)
+    setSelected((prev) => {
+      const next = new Set(prev)
+      const allIn = guids.length > 0 && guids.every((g) => next.has(g))
+      for (const g of guids) allIn ? next.delete(g) : next.add(g)
+      return next
+    })
+  }
+  const sectionPicked = (items) => {
+    const rows = items.filter((it) => !pendingMap[it.guid])
+    return rows.length > 0 && rows.every((it) => selected.has(it.guid))
+  }
+  const section = selectMode ? { toggle: toggleMany, picked: sectionPicked } : null
+  const savePicked = () => { saveMany(picked); setSelected(new Set()) }
+  const readPicked = () => { markReadMany(picked.map((it) => it.guid)); setSelected(new Set()) }
+  const removePicked = () => {
+    scheduleRemoveMany(picked.map((it) => it.guid), onSaved ? 'unsave' : 'ignore')
+    setSelected(new Set())
+  }
+
+  // Bar shown under the tabs in select mode.
+  const selectBar = selectMode && (
+    <div className="rss-selectbar">
+      <button className="sel-btn" onClick={() => toggleMany(selectable)} disabled={selectable.length === 0}>
+        {allPicked ? 'Clear all' : 'Select all'}
+      </button>
+      <span className="sel-count">{picked.length} selected</span>
+      {!onSaved && <button className="sel-btn" onClick={readPicked} disabled={picked.length === 0}>✓ Mark read</button>}
+      {!onSaved && <button className="sel-btn" onClick={savePicked} disabled={picked.length === 0}>🔖 Save</button>}
+      <button className="sel-btn danger" onClick={removePicked} disabled={picked.length === 0}>
+        ✕ {onSaved ? 'Remove' : 'Ignore'}
+      </button>
+      <button className="sel-btn" onClick={leaveSelectMode}>Done</button>
+    </div>
+  )
+  // One-click way back after a group removal (each row still has its own Undo).
+  const undoBar = removing.length > 1 && (
+    <div className="rss-undobar">
+      <span>{removing.length} items will be removed in a few minutes.</span>
+      <button className="sel-btn" onClick={() => undoRemoveMany(removing.map((it) => it.guid))}>↩ Undo all</button>
+    </div>
+  )
 
   return (
     <div>
@@ -370,6 +522,11 @@ export default function RSSWidget({ widget, onChange }) {
             🔖 Saved{saved.length > 0 && <span className="tab-badge">{saved.length}</span>}
           </button>
         </div>
+        <button
+          className={'head-btn' + (selectMode ? ' on' : '')}
+          onClick={() => (selectMode ? leaveSelectMode() : setSelectMode(true))}
+          title="Select several items"
+        >☑</button>
         <button className="head-btn" onClick={() => setShowSettings(true)} title="Feed settings">⚙</button>
       </div>
 
@@ -387,17 +544,27 @@ export default function RSSWidget({ widget, onChange }) {
                 </button>
               ))}
             </div>
-            <CategoryList
-              categories={categorize(
-                (curSavedSite === 'all' ? saved : saved.filter((x) => savedKey(x) === curSavedSite))
-                  .slice()
-                  .sort((a, b) => (b.published || '').localeCompare(a.published || '')),
-                filters,
-              )}
-              collapsed={collapsed}
-              toggleCat={toggleCat}
-              renderRow={savedRow}
+            <input
+              type="search"
+              className="rss-search"
+              placeholder="Search saved items…"
+              aria-label="Search saved items"
+              value={savedQuery}
+              onChange={(e) => setSavedQuery(e.target.value)}
             />
+            {selectBar}
+            {undoBar}
+            {query && visible.length === 0 ? (
+              <div className="center-note">No saved items match “{savedQuery.trim()}”.</div>
+            ) : (
+              <CategoryList
+                categories={categories}
+                collapsed={collapsed}
+                toggleCat={toggleCat}
+                renderRow={savedRow}
+                section={section}
+              />
+            )}
           </>
         )
       ) : (
@@ -406,15 +573,14 @@ export default function RSSWidget({ widget, onChange }) {
           {smartFilter && llmError && (
             <div className="err-note">⚠ Smart filter unavailable — word matching is handling filtering. ({llmError})</div>
           )}
+          {selectBar}
+          {undoBar}
           <CategoryList
-            categories={categorize(
-              (data || []).filter((it) => it.feedUrl === current && inFeed(it)).slice(0, s.length || 50),
-              filters,
-              { enabled: smartFilter, cats: st.llmCats || {} },
-            )}
+            categories={categories}
             collapsed={collapsed}
             toggleCat={toggleCat}
             renderRow={liveRow}
+            section={section}
           />
         </>
       )}
@@ -423,8 +589,9 @@ export default function RSSWidget({ widget, onChange }) {
 }
 
 // CategoryList renders filter sections with collapsible headers. With a single
-// "All" category (no filters) it renders a bare list (no header).
-function CategoryList({ categories, collapsed, toggleCat, renderRow }) {
+// "All" category (no filters) it renders a bare list (no header). In select
+// mode `section` is set and each header gets a toggle for its own rows.
+function CategoryList({ categories, collapsed, toggleCat, renderRow, section }) {
   if (categories.length === 0) return <div className="center-note">Nothing here.</div>
   return categories.map(({ name, items }) => {
     const hasHeader = categories.length > 1
@@ -436,6 +603,11 @@ function CategoryList({ categories, collapsed, toggleCat, renderRow }) {
             <span className="cat-arrow">{isCollapsed ? '▶' : '▼'}</span>
             {name}
             <span className="cat-count">{items.length}</span>
+            {section && (
+              <button className="sel-btn" onClick={(e) => { e.stopPropagation(); section.toggle(items) }}>
+                {section.picked(items) ? 'Clear' : 'Select'}
+              </button>
+            )}
           </div>
         )}
         {!isCollapsed && <ul className="feed-list">{items.map(renderRow)}</ul>}

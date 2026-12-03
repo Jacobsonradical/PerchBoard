@@ -214,6 +214,29 @@ body {
 }
 .feed-item .act.undo:hover { color: #fff; background: var(--blue); }
 
+/* Select mode: the whole row is clickable, with a checkbox in front and the
+   title as plain text (same look as the link it replaces). */
+.feed-item.selectable { cursor: pointer; user-select: none; border-radius: 8px; }
+.feed-item.selectable:hover { background: rgba(128,128,128,0.12); }
+.feed-item.selectable.selected { background: rgba(10,132,255,0.16); }
+.feed-item .feed-check { flex: 0 0 auto; width: 15px; height: 15px; margin: 4px 0 0; padding: 0; accent-color: var(--blue); pointer-events: none; }
+.feed-item .feed-title { color: var(--fg); font-size: calc(15px * var(--font-scale)); line-height: 1.4; font-weight: 600; }
+.feed-item.read .feed-title { color: var(--fg-dim); font-weight: 400; opacity: 0.55; }
+.feed-item.flat .feed-title { color: var(--fg-dim); font-weight: 400; }
+/* Group-action bar under the tabs, and the "undo all" strip after a group removal.
+   Sticky, so the actions stay reachable while scrolling a long list. */
+.rss-selectbar, .rss-undobar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 8px; margin-bottom: 6px; border-radius: 10px; background: var(--fill); font-size: 12px; color: var(--fg-dim); }
+.rss-selectbar { position: sticky; top: -8px; z-index: 5; backdrop-filter: blur(10px); }
+.rss-selectbar .sel-count, .rss-undobar span { flex: 1; min-width: 70px; }
+.sel-btn { flex: 0 0 auto; background: var(--fill-strong); border: none; border-radius: 980px; padding: 4px 11px; font-size: 12px; font-weight: 600; color: var(--fg); cursor: pointer; white-space: nowrap; }
+.sel-btn:hover:not(:disabled) { background: var(--blue); color: #fff; }
+.sel-btn.danger:hover:not(:disabled) { background: #e5484d; }
+.sel-btn:disabled { opacity: 0.4; cursor: default; }
+.feed-cat .sel-btn { padding: 2px 9px; font-size: 11px; letter-spacing: 0; }
+.head-btn.on { color: #fff; background: var(--blue); }
+/* Search box at the top of the Saved tab. */
+.rss-search { width: 100%; box-sizing: border-box; margin-bottom: 8px; padding: 6px 11px; font-size: 12.5px; }
+
 /* New items slide/fade in as they fill freed slots (on remove/save). React only
  * mounts the newly-entering row, so only it animates — existing rows just shift. */
 @keyframes feedIn { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
